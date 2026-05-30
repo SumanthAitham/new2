@@ -139,17 +139,34 @@ class YouTubeMonitor:
     # ------------------------------------------------------------------
 
     async def _open_stream(self) -> None:
-        """Navigate to the YouTube live URL."""
+        """
+        Navigate to the YouTube live URL.
+
+        Supports both fixed video URLs (watch?v=...) and channel live URLs
+        (youtube.com/@Channel/live or youtube.com/c/Channel/live).
+        Channel live URLs redirect automatically to the current day's stream.
+        """
         assert self._context is not None
         pages = self._context.pages
         self._page = pages[0] if pages else await self._context.new_page()
 
-        log.info("Opening YouTube stream: %s", config.YOUTUBE_LIVE_URL)
-        await self._page.goto(config.YOUTUBE_LIVE_URL, timeout=config.PAGE_LOAD_TIMEOUT_MS,
+        url = config.YOUTUBE_LIVE_URL
+        log.info("Opening YouTube stream: %s", url)
+        await self._page.goto(url, timeout=config.PAGE_LOAD_TIMEOUT_MS,
                               wait_until="domcontentloaded")
-        # Let the page stabilise
-        await asyncio.sleep(3)
-        log.info("Stream page loaded.")
+        await asyncio.sleep(4)
+
+        # After redirect, log the actual video URL we landed on
+        final_url = self._page.url
+        if final_url != url:
+            log.info("Redirected to: %s", final_url)
+
+        # Check if stream is actually live (look for live badge or chat)
+        page_text = await self._page.content()
+        if "isn't available" in page_text or "video unavailable" in page_text.lower():
+            raise RuntimeError("Stream page reports video unavailable.")
+
+        log.info("Stream page loaded (final URL: %s).", final_url)
 
     async def _wait_for_chat(self) -> None:
         """Locate the live chat — either inline or in an iframe."""
@@ -186,28 +203,62 @@ class YouTubeMonitor:
         assert self._chat_page is not None
         log.info("Chat polling started (interval=%.1fs).", config.CHAT_POLL_INTERVAL_SECONDS)
         stream_title = await self._get_stream_title()
+        consecutive_errors = 0
 
         while self._running:
             try:
                 text_batch = await self._read_chat_messages()
+                consecutive_errors = 0  # reset on success
                 for link in extract_form_links(text_batch):
                     if link not in self._seen_links:
                         self._seen_links.add(link)
                         log.info("New form link detected: %s", link)
                         await on_form_found(link, stream_title)
-            except Exception as exc:
-                log.warning("Poll iteration error (will retry): %s", exc)
-                await self._save_screenshot("poll_error")
-                await asyncio.sleep(5)
-                # Re-locate chat after DOM disruption
-                try:
+
+                # Detect if stream ended (chat disappears or page changes)
+                if await self._stream_ended():
+                    log.warning("Stream appears to have ended. Re-navigating in 60 seconds…")
+                    await asyncio.sleep(60)
+                    await self._open_stream()
                     await self._wait_for_chat()
                     stream_title = await self._get_stream_title()
+
+            except Exception as exc:
+                consecutive_errors += 1
+                log.warning("Poll iteration error #%d (will retry): %s", consecutive_errors, exc)
+                await self._save_screenshot("poll_error")
+
+                # Back off longer after repeated failures
+                backoff = min(10 * consecutive_errors, 120)
+                await asyncio.sleep(backoff)
+
+                try:
+                    await self._open_stream()
+                    await self._wait_for_chat()
+                    stream_title = await self._get_stream_title()
+                    consecutive_errors = 0
                 except Exception:
-                    log.error("Could not re-locate chat:\n%s", traceback.format_exc())
-                    raise
+                    log.error("Could not recover chat:\n%s", traceback.format_exc())
+                    if consecutive_errors >= config.MAX_RETRIES:
+                        raise
 
             await asyncio.sleep(config.CHAT_POLL_INTERVAL_SECONDS)
+
+    async def _stream_ended(self) -> bool:
+        """Return True if the stream has ended or chat is gone."""
+        if self._page is None:
+            return False
+        try:
+            content = await self._page.content()
+            ended_signals = [
+                "this live stream has ended",
+                "this live stream recording",
+                "watch the full video",
+                "live stream ended",
+            ]
+            return any(s in content.lower() for s in ended_signals)
+        except Exception:
+            return False
 
     async def _read_chat_messages(self) -> str:
         """Extract text content of all currently visible chat messages."""
